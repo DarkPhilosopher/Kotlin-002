@@ -1,0 +1,2519 @@
+=== FILE: app/src/main/java/com/virtualtouch/studio/service/TouchOverlayService.kt ===
+package com.virtualtouch.studio.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.graphics.PixelFormat
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.platform.ComposeView
+import androidx.core.app.NotificationCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.LifecycleService
+import androidx.lifecycle.setViewTreeLifecycleOwner
+import androidx.savedstate.SavedStateRegistry
+import androidx.savedstate.SavedStateRegistryController
+import androidx.savedstate.SavedStateRegistryOwner
+import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.virtualtouch.studio.audio.NativeToneSynthesizer
+import com.virtualtouch.studio.data.OfflineMacroStore
+import com.virtualtouch.studio.model.DeckButtonConfig
+import com.virtualtouch.studio.model.MacroSequence
+import com.virtualtouch.studio.model.OverlayTab
+import com.virtualtouch.studio.model.StudioSettings
+import com.virtualtouch.studio.model.TouchEventRecord
+import com.virtualtouch.studio.script.LiveScriptEngine
+import com.virtualtouch.studio.script.ScriptCompileResult
+import com.virtualtouch.studio.ui.FloatingBubbleContent
+import com.virtualtouch.studio.ui.MainActivity
+import com.virtualtouch.studio.ui.OverlayStudioContent
+import com.virtualtouch.studio.ui.TargetMarkerContent
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlin.math.abs
+
+class TouchOverlayService : LifecycleService(), SavedStateRegistryOwner {
+
+    private val savedStateRegistryController = SavedStateRegistryController.create(this)
+    override val savedStateRegistry: SavedStateRegistry
+        get() = savedStateRegistryController.savedStateRegistry
+
+    private lateinit var windowManager: WindowManager
+    private lateinit var store: OfflineMacroStore
+    private val synth = NativeToneSynthesizer()
+
+    private var bubbleView: ComposeView? = null
+    private var panelView: ComposeView? = null
+    private var targeterView: ComposeView? = null
+
+    private lateinit var bubbleParams: WindowManager.LayoutParams
+    private lateinit var panelParams: WindowManager.LayoutParams
+    private lateinit var targeterParams: WindowManager.LayoutParams
+
+    val activeTab = mutableStateOf(OverlayTab.PAD)
+    val isPanelExpanded = mutableStateOf(false)
+    val isTargeterVisible = mutableStateOf(false)
+    val targetNormX = mutableStateOf(0.5f)
+    val targetNormY = mutableStateOf(0.5f)
+    val activeStepIndex = mutableStateOf(-1)
+
+    val macros = mutableStateListOf<MacroSequence>()
+    val deckButtons = mutableStateListOf<DeckButtonConfig>()
+    val settings = mutableStateOf(StudioSettings())
+    val eventLogs = mutableStateListOf<TouchEventRecord>()
+    val liveScriptText = mutableStateOf(LiveScriptEngine.DEFAULT_SCRIPT)
+    val appTitle = mutableStateOf("Virtual Touch Studio")
+    val bubbleLabel = mutableStateOf("VTS Touch")
+    val accentHex = mutableStateOf(0xFF38BDF8L)
+
+    override fun onCreate() {
+        savedStateRegistryController.performRestore(null)
+        super.onCreate()
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        store = OfflineMacroStore(this)
+
+        macros.addAll(store.loadMacros())
+        deckButtons.addAll(store.loadDeckButtons())
+        settings.value = store.loadSettings()
+        liveScriptText.value = store.loadLiveScript(LiveScriptEngine.DEFAULT_SCRIPT)
+        applyAppCode(liveScriptText.value, runMacro = false)
+
+        startForeground(NOTIFICATION_ID, createNotification())
+        attachBubbleOverlay()
+        if (isTargeterVisible.value) {
+            toggleTargeterOverlay(true)
+        }
+        _isRunning.value = true
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        when (intent?.action) {
+            ACTION_EXPAND -> setPanelExpanded(true)
+            ACTION_COLLAPSE -> setPanelExpanded(false)
+            ACTION_STOP -> stopSelf()
+        }
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        VirtualTouchAccessibilityService.instance?.stopPlayback()
+        detachAllViews()
+        _isRunning.value = false
+        super.onDestroy()
+    }
+
+    private fun screenDimensions(): Pair<Int, Int> {
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(metrics)
+        return metrics.widthPixels to metrics.heightPixels
+    }
+
+    private fun overlayWindowType(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+    private fun attachBubbleOverlay() {
+        val (sw, sh) = screenDimensions()
+        bubbleParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = (sw * 0.04f).toInt()
+            y = (sh * 0.28f).toInt()
+        }
+
+        val view = createLifecycleComposeView().apply {
+            setContent {
+                FloatingBubbleContent(
+                    bubbleLabel = bubbleLabel.value,
+                    accentHex = accentHex.value,
+                    expanded = isPanelExpanded.value,
+                    locked = settings.value.panelLocked,
+                    onToggleExpand = { setPanelExpanded(!isPanelExpanded.value) },
+                    onStopService = { stopSelf() }
+                )
+            }
+            setDraggableTouchListener(this, bubbleParams) {
+                setPanelExpanded(!isPanelExpanded.value)
+            }
+        }
+
+        bubbleView = view
+        windowManager.addView(view, bubbleParams)
+    }
+
+    fun setPanelExpanded(expanded: Boolean) {
+        isPanelExpanded.value = expanded
+        if (expanded) {
+            if (panelView == null) attachStudioPanel()
+            panelView?.visibility = View.VISIBLE
+        } else {
+            panelView?.visibility = View.GONE
+        }
+    }
+
+    private fun attachStudioPanel() {
+        val (sw, sh) = screenDimensions()
+        val panelWidth = (sw * 0.92f).toInt().coerceAtMost(1080)
+        val panelHeight = (sh * 0.56f).toInt().coerceAtLeast(620)
+
+        panelParams = WindowManager.LayoutParams(
+            panelWidth,
+            panelHeight,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.CENTER
+        }
+
+        val view = createLifecycleComposeView().apply {
+            setContent {
+                OverlayStudioContent(
+                    service = this@TouchOverlayService,
+                    screenWidth = sw,
+                    screenHeight = sh,
+                    onClosePanel = { setPanelExpanded(false) }
+                )
+            }
+        }
+
+        panelView = view
+        windowManager.addView(view, panelParams)
+    }
+
+    fun toggleTargeterOverlay(show: Boolean) {
+        isTargeterVisible.value = show
+        if (show) {
+            if (targeterView != null) return
+            val (sw, sh) = screenDimensions()
+            targeterParams = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                overlayWindowType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = (targetNormX.value * sw).toInt() - 60
+                y = (targetNormY.value * sh).toInt() - 60
+            }
+
+            val marker = createLifecycleComposeView().apply {
+                setContent {
+                    TargetMarkerContent(
+                        normX = targetNormX.value,
+                        normY = targetNormY.value,
+                        onTestTap = {
+                            dispatchOsTap(targetNormX.value, targetNormY.value)
+                        }
+                    )
+                }
+                setDraggableTouchListener(this, targeterParams) {
+                    // Tap marker to dispatch single OS tap at crosshair
+                    dispatchOsTap(targetNormX.value, targetNormY.value)
+                }
+                setOnTouchListener { v, event ->
+                    val handled = handleDrag(v, event, targeterParams) {
+                        dispatchOsTap(targetNormX.value, targetNormY.value)
+                    }
+                    targetNormX.value = ((targeterParams.x + 60f) / sw).coerceIn(0.02f, 0.98f)
+                    targetNormY.value = ((targeterParams.y + 60f) / sh).coerceIn(0.02f, 0.98f)
+                    handled
+                }
+            }
+            targeterView = marker
+            windowManager.addView(marker, targeterParams)
+        } else {
+            targeterView?.let { runCatching { windowManager.removeView(it) } }
+            targeterView = null
+        }
+    }
+
+    fun dispatchOsTap(normX: Float, normY: Float, durationMs: Long = 70L) {
+        val (sw, sh) = screenDimensions()
+        val px = normX.coerceIn(0.01f, 0.99f) * sw
+        val py = normY.coerceIn(0.01f, 0.99f) * sh
+        provideFeedback(520f)
+        logTouchEvent("OS_TAP", 0, normX, normY, "${px.toInt()}x${py.toInt()}")
+        VirtualTouchAccessibilityService.instance?.dispatchTap(px, py, durationMs)
+    }
+
+    fun dispatchOsSwipe(normX1: Float, normY1: Float, normX2: Float, normY2: Float, durationMs: Long = 280L) {
+        val (sw, sh) = screenDimensions()
+        provideFeedback(440f)
+        logTouchEvent("OS_SWIPE", 0, normX1, normY1, "-> ${(normX2 * 100).toInt()}%,${(normY2 * 100).toInt()}%")
+        VirtualTouchAccessibilityService.instance?.dispatchSwipe(
+            normX1 * sw,
+            normY1 * sh,
+            normX2 * sw,
+            normY2 * sh,
+            durationMs
+        )
+    }
+
+    fun runMacroOverOs(sequence: MacroSequence) {
+        val (sw, sh) = screenDimensions()
+        provideFeedback(640f)
+        logTouchEvent("MACRO_START", 0, 0.5f, 0.5f, sequence.name)
+        VirtualTouchAccessibilityService.instance?.playMacro(
+            sequence = sequence,
+            screenWidth = sw,
+            screenHeight = sh,
+            onStepIndex = { idx -> activeStepIndex.value = idx }
+        )
+    }
+
+    fun stopMacro() {
+        VirtualTouchAccessibilityService.instance?.stopPlayback()
+        activeStepIndex.value = -1
+        logTouchEvent("MACRO_STOP", 0, 0f, 0f, "Stopped")
+    }
+
+    fun saveAndRunScript(source: String, runImmediately: Boolean = true): ScriptCompileResult {
+        liveScriptText.value = source
+        store.saveLiveScript(source)
+        return applyAppCode(source, runMacro = runImmediately)
+    }
+
+    private fun applyAppCode(source: String, runMacro: Boolean): ScriptCompileResult {
+        val compiled = LiveScriptEngine.compile(source)
+        val state = compiled.appState ?: return compiled
+
+        appTitle.value = state.appTitle
+        bubbleLabel.value = state.bubbleLabel
+        accentHex.value = state.accentHex
+        val updatedSettings = settings.value.copy(
+            overlayOpacity = state.opacity,
+            hapticsEnabled = state.hapticsEnabled,
+            audioEnabled = state.audioEnabled
+        )
+        updateSettings(updatedSettings)
+
+        if (state.deckButtons.isNotEmpty()) {
+            deckButtons.clear()
+            deckButtons.addAll(state.deckButtons)
+            store.saveDeckButtons(state.deckButtons)
+        }
+
+        if (state.showTargeterOnStart != isTargeterVisible.value) {
+            toggleTargeterOverlay(state.showTargeterOnStart)
+        }
+
+        state.sequence?.let { seq ->
+            val idx = macros.indexOfFirst { it.id == seq.id }
+            if (idx >= 0) macros[idx] = seq else macros.add(0, seq)
+            store.saveMacros(macros.toList())
+            if (runMacro) runMacroOverOs(seq)
+        }
+        return compiled
+    }
+
+    fun updateSettings(next: StudioSettings) {
+        settings.value = next
+        store.saveSettings(next)
+    }
+
+    fun saveMacros(next: List<MacroSequence>) {
+        macros.clear()
+        macros.addAll(next)
+        store.saveMacros(next)
+    }
+
+    fun provideFeedback(freqHz: Float = 440f, durationMs: Int = 55) {
+        if (settings.value.audioEnabled) {
+            synth.playTone(freqHz, durationMs)
+        }
+        if (settings.value.hapticsEnabled) {
+            triggerHaptic(14L)
+        }
+    }
+
+    fun logTouchEvent(action: String, pointerId: Int, normX: Float, normY: Float, detail: String = "") {
+        eventLogs.add(
+            0,
+            TouchEventRecord(
+                timestampMs = System.currentTimeMillis(),
+                action = action,
+                pointerId = pointerId,
+                normX = normX,
+                normY = normY,
+                detail = detail
+            )
+        )
+        if (eventLogs.size > 80) {
+            eventLogs.removeRange(80, eventLogs.size)
+        }
+    }
+
+    private fun triggerHaptic(ms: Long) {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                vm.defaultVibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                val v = getSystemService(VIBRATOR_SERVICE) as Vibrator
+                v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+            }
+        }
+    }
+
+    private fun setDraggableTouchListener(
+        view: View,
+        params: WindowManager.LayoutParams,
+        onClick: () -> Unit
+    ) {
+        view.setOnTouchListener { v, event -> handleDrag(v, event, params, onClick) }
+    }
+
+    private var dragStartX = 0
+    private var dragStartY = 0
+    private var touchStartX = 0f
+    private var touchStartY = 0f
+    private var moved = false
+
+    private fun handleDrag(
+        view: View,
+        event: MotionEvent,
+        params: WindowManager.LayoutParams,
+        onClick: () -> Unit
+    ): Boolean {
+        if (settings.value.panelLocked && view === bubbleView) {
+            if (event.action == MotionEvent.ACTION_UP) onClick()
+            return true
+        }
+        return when (event.action) {
+            MotionEvent.ACTION_DOWN -> {
+                dragStartX = params.x
+                dragStartY = params.y
+                touchStartX = event.rawX
+                touchStartY = event.rawY
+                moved = false
+                true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = (event.rawX - touchStartX).toInt()
+                val dy = (event.rawY - touchStartY).toInt()
+                if (abs(dx) > 8 || abs(dy) > 8) moved = true
+                params.x = dragStartX + dx
+                params.y = dragStartY + dy
+                runCatching { windowManager.updateViewLayout(view, params) }
+                true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (!moved) onClick()
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun createLifecycleComposeView(): ComposeView = ComposeView(this).apply {
+        setViewTreeLifecycleOwner(this@TouchOverlayService)
+        setViewTreeSavedStateRegistryOwner(this@TouchOverlayService)
+    }
+
+    private fun detachAllViews() {
+        listOf(bubbleView, panelView, targeterView).forEach { v ->
+            if (v != null) runCatching { windowManager.removeView(v) }
+        }
+        bubbleView = null
+        panelView = null
+        targeterView = null
+    }
+
+    private fun createNotification(): Notification {
+        val mgr = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                "Virtual Touch Studio Overlay",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            mgr.createNotificationChannel(ch)
+        }
+
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, TouchOverlayService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Virtual Touch Studio Active")
+            .setContentText("Floating touch overlay is ready over all apps offline.")
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setContentIntent(openIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop Overlay", stopIntent)
+            .setOngoing(true)
+            .build()
+    }
+
+    companion object {
+        private const val CHANNEL_ID = "vts_overlay_channel"
+        private const val NOTIFICATION_ID = 4102
+        const val ACTION_EXPAND = "com.virtualtouch.studio.EXPAND"
+        const val ACTION_COLLAPSE = "com.virtualtouch.studio.COLLAPSE"
+        const val ACTION_STOP = "com.virtualtouch.studio.STOP"
+
+        private val _isRunning = MutableStateFlow(false)
+        val isRunning: StateFlow<Boolean> = _isRunning
+
+        fun start(context: Context) {
+            val intent = Intent(context, TouchOverlayService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stop(context: Context) {
+            context.stopService(Intent(context, TouchOverlayService::class.java))
+        }
+    }
+}
+
+
+=== FILE: app/src/main/java/com/virtualtouch/studio/service/VirtualTouchAccessibilityService.kt ===
+package com.virtualtouch.studio.service
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.graphics.Path
+import android.view.accessibility.AccessibilityEvent
+import com.virtualtouch.studio.model.GestureActionType
+import com.virtualtouch.studio.model.MacroSequence
+import com.virtualtouch.studio.model.MacroStep
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+
+class VirtualTouchAccessibilityService : AccessibilityService() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var playbackJob: Job? = null
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        _isConnected.value = true
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // Optional foreground package tracking for per-app macro context
+        event?.packageName?.toString()?.let { pkg ->
+            if (pkg != packageName) {
+                _foregroundPackage.value = pkg
+            }
+        }
+    }
+
+    override fun onInterrupt() {
+        stopPlayback()
+    }
+
+    override fun onDestroy() {
+        stopPlayback()
+        _isConnected.value = false
+        if (instance === this) instance = null
+        super.onDestroy()
+    }
+
+    fun dispatchTap(x: Float, y: Float, durationMs: Long = 70L, onDone: ((Boolean) -> Unit)? = null) {
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(20L, 4000L))
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        dispatchGesture(gesture, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                onDone?.invoke(true)
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                onDone?.invoke(false)
+            }
+        }, null)
+    }
+
+    fun dispatchSwipe(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long = 280L,
+        onDone: ((Boolean) -> Unit)? = null
+    ) {
+        val path = Path().apply {
+            moveTo(startX, startY)
+            lineTo(endX, endY)
+        }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(40L, 6000L))
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        dispatchGesture(gesture, object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription?) {
+                onDone?.invoke(true)
+            }
+
+            override fun onCancelled(gestureDescription: GestureDescription?) {
+                onDone?.invoke(false)
+            }
+        }, null)
+    }
+
+    fun playMacro(
+        sequence: MacroSequence,
+        screenWidth: Int,
+        screenHeight: Int,
+        onStepIndex: (Int) -> Unit = {},
+        onComplete: () -> Unit = {}
+    ) {
+        stopPlayback()
+        if (sequence.steps.isEmpty()) {
+            onComplete()
+            return
+        }
+
+        _isPlaying.value = true
+        playbackJob = serviceScope.launch {
+            val speed = sequence.speed.coerceIn(0.25f, 4.0f)
+            val infinite = sequence.loopCount <= 0
+            var loop = 0
+
+            while (isActive && (infinite || loop < sequence.loopCount)) {
+                for ((idx, step) in sequence.steps.withIndex()) {
+                    if (!isActive) break
+                    onStepIndex(idx)
+                    executeStepSuspending(step, screenWidth, screenHeight, speed)
+                    val pause = (step.delayAfterMs / speed).toLong().coerceAtLeast(10L)
+                    delay(pause)
+                }
+                loop++
+            }
+
+            _isPlaying.value = false
+            onStepIndex(-1)
+            onComplete()
+        }
+    }
+
+    private suspend fun executeStepSuspending(
+        step: MacroStep,
+        screenWidth: Int,
+        screenHeight: Int,
+        speed: Float
+    ) {
+        val sx = (step.normX.coerceIn(0.01f, 0.99f)) * screenWidth
+        val sy = (step.normY.coerceIn(0.01f, 0.99f)) * screenHeight
+        val dur = (step.durationMs / speed).toLong().coerceAtLeast(25L)
+
+        when (step.type) {
+            GestureActionType.WAIT -> delay(dur)
+            GestureActionType.TAP, GestureActionType.HOLD -> {
+                suspendCancellableCoroutine<Unit> { cont ->
+                    dispatchTap(sx, sy, dur) {
+                        if (cont.isActive) cont.resume(Unit)
+                    }
+                }
+            }
+            GestureActionType.SWIPE -> {
+                val ex = ((step.endNormX ?: step.normX).coerceIn(0.01f, 0.99f)) * screenWidth
+                val ey = ((step.endNormY ?: step.normY).coerceIn(0.01f, 0.99f)) * screenHeight
+                suspendCancellableCoroutine<Unit> { cont ->
+                    dispatchSwipe(sx, sy, ex, ey, dur) {
+                        if (cont.isActive) cont.resume(Unit)
+                    }
+                }
+            }
+        }
+    }
+
+    fun stopPlayback() {
+        playbackJob?.cancel()
+        playbackJob = null
+        _isPlaying.value = false
+    }
+
+    companion object {
+        @Volatile
+        var instance: VirtualTouchAccessibilityService? = null
+            private set
+
+        private val _isConnected = MutableStateFlow(false)
+        val isConnected: StateFlow<Boolean> = _isConnected
+
+        private val _isPlaying = MutableStateFlow(false)
+        val isPlaying: StateFlow<Boolean> = _isPlaying
+
+        private val _foregroundPackage = MutableStateFlow("Android System")
+        val foregroundPackage: StateFlow<String> = _foregroundPackage
+    }
+}
+
+
+=== FILE: app/src/main/java/com/virtualtouch/studio/ui/OverlayStudioContent.kt ===
+package com.virtualtouch.studio.ui
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.virtualtouch.studio.model.GestureActionType
+import com.virtualtouch.studio.model.MacroSequence
+import com.virtualtouch.studio.model.MacroStep
+import com.virtualtouch.studio.model.OverlayTab
+import com.virtualtouch.studio.script.LiveScriptEngine
+import com.virtualtouch.studio.service.TouchOverlayService
+import com.virtualtouch.studio.service.VirtualTouchAccessibilityService
+import kotlin.math.roundToInt
+
+private val BgDark = Color(0xFF0B0F17)
+private val PanelDark = Color(0xFF141B29)
+private val PanelElev = Color(0xFF1E293B)
+private val BorderDark = Color(0xFF334155)
+private val AccentSky = Color(0xFF38BDF8)
+private val GreenOk = Color(0xFF22C55E)
+private val RedStop = Color(0xFFEF4444)
+private val TextMain = Color(0xFFF8FAFC)
+private val TextMuted = Color(0xFF94A3B8)
+
+@Composable
+fun FloatingBubbleContent(
+    bubbleLabel: String,
+    accentHex: Long,
+    expanded: Boolean,
+    locked: Boolean,
+    onToggleExpand: () -> Unit,
+    onStopService: () -> Unit
+) {
+    val accentColor = Color(accentHex)
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(PanelDark.copy(alpha = 0.94f))
+            .border(1.5.dp, if (expanded) accentColor else BorderDark, RoundedCornerShape(14.dp))
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(10.dp)
+                .clip(CircleShape)
+                .background(if (locked) RedStop else accentColor)
+        )
+        Text(
+            text = if (expanded) "Hide Studio" else bubbleLabel,
+            color = TextMain,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Text(
+            text = "×",
+            color = TextMuted,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable { onStopService() }
+                .padding(horizontal = 4.dp)
+        )
+    }
+}
+
+@Composable
+fun TargetMarkerContent(
+    normX: Float,
+    normY: Float,
+    onTestTap: () -> Unit
+) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .clip(CircleShape)
+                .background(AccentSky.copy(alpha = 0.22f))
+                .border(2.dp, AccentSky, CircleShape)
+                .clickable { onTestTap() },
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(Color.White)
+            )
+        }
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = "${(normX * 100).roundToInt()}%, ${(normY * 100).roundToInt()}%",
+            color = TextMain,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier
+                .background(BgDark.copy(alpha = 0.88f), RoundedCornerShape(4.dp))
+                .padding(horizontal = 4.dp, vertical = 1.dp)
+        )
+    }
+}
+
+@Composable
+fun OverlayStudioContent(
+    service: TouchOverlayService,
+    screenWidth: Int,
+    screenHeight: Int,
+    onClosePanel: () -> Unit
+) {
+    val activeTab by service.activeTab
+    val settings by service.settings
+    val titleText by service.appTitle
+    val liveAccent = Color(service.accentHex.value)
+    val isA11yConnected by VirtualTouchAccessibilityService.isConnected.collectAsState()
+    val isPlaying by VirtualTouchAccessibilityService.isPlaying.collectAsState()
+    val foregroundPkg by VirtualTouchAccessibilityService.foregroundPackage.collectAsState()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .alpha(settings.overlayOpacity)
+            .clip(RoundedCornerShape(14.dp))
+            .background(BgDark)
+            .border(1.dp, BorderDark, RoundedCornerShape(14.dp))
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        // Header Bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(PanelDark, RoundedCornerShape(10.dp))
+                .border(1.dp, BorderDark, RoundedCornerShape(10.dp))
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text(
+                    text = titleText,
+                    color = TextMain,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Over: $foregroundPkg · ${if (isA11yConnected) "OS Engine Ready" else "Enable Accessibility"}",
+                    color = if (isA11yConnected) GreenOk else Color(0xFFF59E0B),
+                    fontSize = 11.sp
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (isPlaying) {
+                    SmallActionButton("Stop", RedStop) { service.stopMacro() }
+                }
+                SmallActionButton(if (settings.panelLocked) "Unlock" else "Lock", PanelElev) {
+                    service.updateSettings(settings.copy(panelLocked = !settings.panelLocked))
+                }
+                SmallActionButton("Min", PanelElev) { onClosePanel() }
+            }
+        }
+
+        // Tab Strip
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            OverlayTab.entries.forEach { tab ->
+                val selected = tab == activeTab
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(if (selected) PanelElev else PanelDark)
+                        .border(1.dp, if (selected) liveAccent else BorderDark, RoundedCornerShape(7.dp))
+                        .clickable { service.activeTab.value = tab }
+                        .padding(vertical = 7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = tab.title,
+                        color = if (selected) TextMain else TextMuted,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        // Active Stage
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(PanelDark)
+                .border(1.dp, BorderDark, RoundedCornerShape(10.dp))
+                .padding(10.dp)
+        ) {
+            when (activeTab) {
+                OverlayTab.PAD -> TouchPadTab(service, screenWidth, screenHeight)
+                OverlayTab.MACROS -> MacrosTab(service)
+                OverlayTab.SCRIPT -> ScriptTab(service)
+                OverlayTab.DECK -> DeckTab(service)
+                OverlayTab.TARGETER -> TargeterTab(service)
+                OverlayTab.SYNTH -> SynthTab(service)
+                OverlayTab.EVENTS -> EventsTab(service)
+                OverlayTab.SETTINGS -> SettingsTab(service)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TouchPadTab(service: TouchOverlayService, screenWidth: Int, screenHeight: Int) {
+    val activePointers = remember { mutableStateMapOf<Long, Offset>() }
+    var lastMirrorTap by remember { mutableStateOf("Touch pad to inspect or mirror to OS") }
+    var mirrorToOs by remember { mutableStateOf(false) }
+
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = lastMirrorTap,
+                color = TextMuted,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace
+            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Mirror OS", color = TextMuted, fontSize = 11.sp)
+                Switch(checked = mirrorToOs, onCheckedChange = { mirrorToOs = it })
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(BgDark)
+                .border(1.dp, BorderDark, RoundedCornerShape(8.dp))
+                .pointerInput(mirrorToOs) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        activePointers[down.id.value] = down.position
+                        val nx = (down.position.x / size.width).coerceIn(0f, 1f)
+                        val ny = (down.position.y / size.height).coerceIn(0f, 1f)
+                        lastMirrorTap = "X=${(nx * screenWidth).toInt()} Y=${(ny * screenHeight).toInt()}"
+                        service.logTouchEvent("PAD_DOWN", down.id.value.toInt(), nx, ny)
+                        if (mirrorToOs) {
+                            service.dispatchOsTap(nx, ny)
+                        } else {
+                            service.provideFeedback(380f + nx * 300f, 35)
+                        }
+
+                        do {
+                            val event = awaitPointerEvent()
+                            event.changes.forEach { ch ->
+                                if (ch.pressed) {
+                                    activePointers[ch.id.value] = ch.position
+                                } else {
+                                    activePointers.remove(ch.id.value)
+                                }
+                            }
+                        } while (event.changes.any { it.pressed })
+                        activePointers.clear()
+                    }
+                }
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val cols = 6
+                val rows = 4
+                for (c in 1 until cols) {
+                    val x = size.width * c / cols
+                    drawLine(BorderDark.copy(alpha = 0.35f), Offset(x, 0f), Offset(x, size.height), 1f)
+                }
+                for (r in 1 until rows) {
+                    val y = size.height * r / rows
+                    drawLine(BorderDark.copy(alpha = 0.35f), Offset(0f, y), Offset(size.width, y), 1f)
+                }
+
+                activePointers.values.forEach { pos ->
+                    drawCircle(AccentSky.copy(alpha = 0.25f), radius = 44f, center = pos)
+                    drawCircle(AccentSky, radius = 24f, center = pos, style = Stroke(width = 3f))
+                    drawLine(AccentSky.copy(alpha = 0.45f), Offset(pos.x, 0f), Offset(pos.x, size.height), 1.2f)
+                    drawLine(AccentSky.copy(alpha = 0.45f), Offset(0f, pos.y), Offset(size.width, pos.y), 1.2f)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MacrosTab(service: TouchOverlayService) {
+    val activeStep by service.activeStepIndex
+    val isPlaying by VirtualTouchAccessibilityService.isPlaying.collectAsState()
+
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Offline OS Macros", color = TextMain, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            SmallActionButton("+ Add Target Step", AccentSky) {
+                val current = service.macros.toMutableList()
+                val target = current.firstOrNull()
+                if (target != null) {
+                    val nextStep = MacroStep(
+                        id = "st-${System.currentTimeMillis()}",
+                        type = GestureActionType.TAP,
+                        label = "Target (${(service.targetNormX.value * 100).toInt()}%, ${(service.targetNormY.value * 100).toInt()}%)",
+                        normX = service.targetNormX.value,
+                        normY = service.targetNormY.value,
+                        durationMs = 80L,
+                        delayAfterMs = 200L
+                    )
+                    current[0] = target.copy(steps = target.steps + nextStep)
+                    service.saveMacros(current)
+                }
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            itemsIndexed(service.macros) { idx, seq ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(BgDark, RoundedCornerShape(8.dp))
+                        .border(1.dp, BorderDark, RoundedCornerShape(8.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(seq.name, color = TextMain, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                "${seq.steps.size} steps · ${if (seq.loopCount == 0) "Loop ∞" else "${seq.loopCount}x"} · ${seq.speed}x",
+                                color = TextMuted,
+                                fontSize = 11.sp
+                            )
+                        }
+                        SmallActionButton(
+                            label = if (isPlaying) "Stop" else "Run Over OS",
+                            bg = if (isPlaying) RedStop else GreenOk
+                        ) {
+                            if (isPlaying) service.stopMacro() else service.runMacroOverOs(seq)
+                        }
+                    }
+
+                    seq.steps.forEachIndexed { stepIdx, step ->
+                        val active = idx == 0 && activeStep == stepIdx
+                        Text(
+                            text = "${stepIdx + 1}. [${step.type.name}] ${step.label} (${(step.normX * 100).toInt()}%, ${(step.normY * 100).toInt()}%)",
+                            color = if (active) AccentSky else TextMuted,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScriptTab(service: TouchOverlayService) {
+    var draft by remember { mutableStateOf(service.liveScriptText.value) }
+    var statusMsg by remember { mutableStateOf("Changes persist across app restarts offline") }
+    var isError by remember { mutableStateOf(false) }
+
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "App Code (Offline Persistent)",
+                color = TextMain,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                SmallActionButton("Reset", PanelElev) {
+                    draft = LiveScriptEngine.DEFAULT_SCRIPT
+                    service.saveAndRunScript(draft, runImmediately = false)
+                    isError = false
+                    statusMsg = "Restored default app code"
+                }
+                SmallActionButton("Save", Color(0xFF0284C7)) {
+                    val result = service.saveAndRunScript(draft, runImmediately = false)
+                    if (result.errors.isEmpty()) {
+                        isError = false
+                        statusMsg = "Saved! App UI & behavior updated for next launch"
+                    } else {
+                        isError = true
+                        statusMsg = result.errors.first()
+                    }
+                }
+                SmallActionButton("Save + Run", GreenOk) {
+                    val result = service.saveAndRunScript(draft, runImmediately = true)
+                    if (result.errors.isEmpty()) {
+                        isError = false
+                        statusMsg = "Saved & running ${result.appState?.sequence?.steps?.size ?: 0} steps"
+                    } else {
+                        isError = true
+                        statusMsg = result.errors.first()
+                    }
+                }
+            }
+        }
+
+        BasicTextField(
+            value = draft,
+            onValueChange = { draft = it },
+            cursorBrush = SolidColor(Color(service.accentHex.value)),
+            textStyle = TextStyle(
+                color = TextMain,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                lineHeight = 16.sp
+            ),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(BgDark)
+                .border(1.dp, BorderDark, RoundedCornerShape(8.dp))
+                .padding(10.dp)
+        )
+
+        Text(
+            text = statusMsg,
+            color = if (isError) RedStop else Color(service.accentHex.value),
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace
+        )
+    }
+}
+
+@Composable
+private fun DeckTab(service: TouchOverlayService) {
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            "Virtual OS Button Deck — taps inject directly at mapped screen coordinates",
+            color = TextMuted,
+            fontSize = 11.sp
+        )
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(service.deckButtons.chunked(2)) { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    pair.forEach { btn ->
+                        Button(
+                            onClick = {
+                                service.provideFeedback(btn.toneHz, 65)
+                                service.dispatchOsTap(btn.targetNormX, btn.targetNormY, 75L)
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(54.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = PanelElev,
+                                contentColor = TextMain
+                            ),
+                            shape = RoundedCornerShape(9.dp),
+                            contentPadding = PaddingValues(8.dp)
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(btn.label, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    "${(btn.targetNormX * 100).toInt()}%, ${(btn.targetNormY * 100).toInt()}%",
+                                    fontSize = 10.sp,
+                                    color = Color(btn.accentHex),
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TargeterTab(service: TouchOverlayService) {
+    val visible by service.isTargeterVisible
+    val nx by service.targetNormX
+    val ny by service.targetNormY
+
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("Screen Targeter Crosshair", color = TextMain, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+        Text(
+            "Show a floating draggable crosshair over any Android app to capture exact tap coordinates or fire test taps.",
+            color = TextMuted,
+            fontSize = 12.sp
+        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(BgDark, RoundedCornerShape(8.dp))
+                .border(1.dp, BorderDark, RoundedCornerShape(8.dp))
+                .padding(12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text("Floating Target Marker", color = TextMain, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Current: ${(nx * 100).roundToInt()}% , ${(ny * 100).roundToInt()}%",
+                    color = AccentSky,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            Switch(
+                checked = visible,
+                onCheckedChange = { service.toggleTargeterOverlay(it) }
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            SmallActionButton("Fire Tap at Target", GreenOk) {
+                service.dispatchOsTap(nx, ny)
+            }
+            SmallActionButton("Swipe Up from Target", AccentSky) {
+                service.dispatchOsSwipe(nx, (ny + 0.15f).coerceAtMost(0.95f), nx, (ny - 0.25f).coerceAtLeast(0.05f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun SynthTab(service: TouchOverlayService) {
+    var freq by remember { mutableFloatStateOf(440f) }
+
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            "Native AudioTrack XY Pad · ${freq.toInt()} Hz",
+            color = TextMain,
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace
+        )
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .background(BgDark)
+                .border(1.dp, BorderDark, RoundedCornerShape(8.dp))
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        val nx = (down.position.x / size.width).coerceIn(0f, 1f)
+                        val f = 180f + nx * 880f
+                        freq = f
+                        service.provideFeedback(f, 90)
+                        do {
+                            val event = awaitPointerEvent()
+                            event.changes.firstOrNull()?.let { ch ->
+                                if (ch.pressed) {
+                                    val mx = (ch.position.x / size.width).coerceIn(0f, 1f)
+                                    val mf = 180f + mx * 880f
+                                    freq = mf
+                                    service.provideFeedback(mf, 60)
+                                }
+                            }
+                        } while (event.changes.any { it.pressed })
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Text("Slide across pad to synthesize PCM audio offline", color = TextMuted, fontSize = 12.sp)
+        }
+    }
+}
+
+@Composable
+private fun EventsTab(service: TouchOverlayService) {
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("OS Gesture & Pointer Stream", color = TextMain, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            SmallActionButton("Clear", PanelElev) { service.eventLogs.clear() }
+        }
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            items(service.eventLogs) { row ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(BgDark, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        "${row.action} #${row.pointerId}",
+                        color = AccentSky,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        "${(row.normX * 100).toInt()}%,${(row.normY * 100).toInt()}% ${row.detail}",
+                        color = TextMuted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsTab(service: TouchOverlayService) {
+    val settings by service.settings
+
+    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SettingSwitchRow("Haptic Vibration Feedback", settings.hapticsEnabled) {
+            service.updateSettings(settings.copy(hapticsEnabled = it))
+        }
+        SettingSwitchRow("Native Audio Tone Feedback", settings.audioEnabled) {
+            service.updateSettings(settings.copy(audioEnabled = it))
+        }
+        SettingSwitchRow("Lock Floating Bubble Position", settings.panelLocked) {
+            service.updateSettings(settings.copy(panelLocked = it))
+        }
+        HorizontalDivider(color = BorderDark)
+        Text(
+            "Overlay Opacity: ${(settings.overlayOpacity * 100).roundToInt()}%",
+            color = TextMain,
+            fontSize = 12.sp
+        )
+        Slider(
+            value = settings.overlayOpacity,
+            onValueChange = { service.updateSettings(settings.copy(overlayOpacity = it)) },
+            valueRange = 0.45f..1.0f
+        )
+    }
+}
+
+@Composable
+private fun SettingSwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, color = TextMain, fontSize = 12.sp)
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
+}
+
+@Composable
+private fun SmallActionButton(label: String, bg: Color, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(7.dp))
+            .background(bg)
+            .border(1.dp, BorderDark, RoundedCornerShape(7.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+    ) {
+        Text(label, color = TextMain, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+
+=== FILE: app/src/main/java/com/virtualtouch/studio/ui/MainActivity.kt ===
+package com.virtualtouch.studio.ui
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.virtualtouch.studio.data.OfflineMacroStore
+import com.virtualtouch.studio.script.LiveScriptEngine
+import com.virtualtouch.studio.service.TouchOverlayService
+import com.virtualtouch.studio.service.VirtualTouchAccessibilityService
+
+class MainActivity : ComponentActivity() {
+
+    private var canDrawOverlays by mutableStateOf(false)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        refreshPermissions()
+        val store = OfflineMacroStore(this)
+
+        setContent {
+            var liveCode by remember { mutableStateOf(store.loadLiveScript(LiveScriptEngine.DEFAULT_SCRIPT)) }
+            val compiledState = remember(liveCode) {
+                LiveScriptEngine.compile(liveCode).appState
+            }
+            val activeTitle = compiledState?.appTitle ?: "Virtual Touch Studio"
+            val activeAccent = Color(compiledState?.accentHex ?: 0xFF38BDF8L)
+
+            MaterialTheme {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = Color(0xFF0B0F17)
+                ) {
+                    MainStudioHostScreen(
+                        appTitle = activeTitle,
+                        accentColor = activeAccent,
+                        initialAppCode = liveCode,
+                        canDrawOverlays = canDrawOverlays,
+                        onSaveAppCode = { nextCode ->
+                            val result = LiveScriptEngine.compile(nextCode)
+                            if (result.errors.isEmpty()) {
+                                store.saveLiveScript(nextCode)
+                                result.appState?.let { st ->
+                                    if (st.deckButtons.isNotEmpty()) store.saveDeckButtons(st.deckButtons)
+                                    val prev = store.loadSettings()
+                                    store.saveSettings(
+                                        prev.copy(
+                                            overlayOpacity = st.opacity,
+                                            hapticsEnabled = st.hapticsEnabled,
+                                            audioEnabled = st.audioEnabled
+                                        )
+                                    )
+                                }
+                                liveCode = nextCode
+                                null
+                            } else {
+                                result.errors.first()
+                            }
+                        },
+                        onRequestOverlayPermission = {
+                            val intent = Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:$packageName")
+                            )
+                            startActivity(intent)
+                        },
+                        onOpenAccessibilitySettings = {
+                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        },
+                        onStartOverlay = {
+                            TouchOverlayService.start(this)
+                        },
+                        onStopOverlay = {
+                            TouchOverlayService.stop(this)
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshPermissions()
+    }
+
+    private fun refreshPermissions() {
+        canDrawOverlays = Settings.canDrawOverlays(this)
+    }
+}
+
+@Composable
+private fun MainStudioHostScreen(
+    appTitle: String,
+    accentColor: Color,
+    initialAppCode: String,
+    canDrawOverlays: Boolean,
+    onSaveAppCode: (String) -> String?,
+    onRequestOverlayPermission: () -> Unit,
+    onOpenAccessibilitySettings: () -> Unit,
+    onStartOverlay: () -> Unit,
+    onStopOverlay: () -> Unit
+) {
+    val isOverlayRunning by TouchOverlayService.isRunning.collectAsState()
+    val isA11yReady by VirtualTouchAccessibilityService.isConnected.collectAsState()
+    var codeDraft by remember(initialAppCode) { mutableStateOf(initialAppCode) }
+    var saveStatus by remember { mutableStateOf("Saved offline in app filesDir. Changes persist across restarts.") }
+    var saveError by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Text(
+            text = appTitle,
+            color = Color(0xFFF8FAFC),
+            fontSize = 24.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Text(
+            text = "Offline Android OS touch overlay, gesture injector, and self-editable app code.",
+            color = Color(0xFF94A3B8),
+            fontSize = 14.sp
+        )
+
+        PermissionCard(
+            title = "1. Display Over Other Apps",
+            subtitle = "Grants SYSTEM_ALERT_WINDOW so the floating studio bubble & targeter run over any app.",
+            granted = canDrawOverlays,
+            accentColor = accentColor,
+            buttonLabel = if (canDrawOverlays) "Granted" else "Grant Overlay",
+            onClick = onRequestOverlayPermission
+        )
+
+        PermissionCard(
+            title = "2. Accessibility Gesture Engine",
+            subtitle = "Enables GestureDescription tap, swipe, and hold injection over foreground apps offline.",
+            granted = isA11yReady,
+            accentColor = accentColor,
+            buttonLabel = if (isA11yReady) "Connected" else "Enable Service",
+            onClick = onOpenAccessibilitySettings
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF141B29), RoundedCornerShape(12.dp))
+                .border(1.dp, Color(0xFF334155), RoundedCornerShape(12.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Overlay Service Control",
+                color = Color(0xFFF8FAFC),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(
+                    onClick = onStartOverlay,
+                    enabled = canDrawOverlays && !isOverlayRunning,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF15803D))
+                ) {
+                    Text("Launch OS Overlay")
+                }
+                Button(
+                    onClick = onStopOverlay,
+                    enabled = isOverlayRunning,
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
+                ) {
+                    Text("Stop Overlay")
+                }
+            }
+        }
+
+        // Self-Editable App Code Card (Persists Across Restarts)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF141B29), RoundedCornerShape(12.dp))
+                .border(1.dp, accentColor.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Live App Code (Editable & Persistent)",
+                    color = Color(0xFFF8FAFC),
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Button(
+                    onClick = {
+                        val err = onSaveAppCode(codeDraft)
+                        if (err == null) {
+                            saveError = false
+                            saveStatus = "Saved! Your updated code will load automatically next time you open the app."
+                        } else {
+                            saveError = true
+                            saveStatus = err
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = accentColor)
+                ) {
+                    Text("Save Code", color = Color(0xFF0B0F17), fontWeight = FontWeight.Bold)
+                }
+            }
+
+            BasicTextField(
+                value = codeDraft,
+                onValueChange = { codeDraft = it },
+                cursorBrush = SolidColor(accentColor),
+                textStyle = TextStyle(
+                    color = Color(0xFFF8FAFC),
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    lineHeight = 18.sp
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(260.dp)
+                    .background(Color(0xFF0B0F17), RoundedCornerShape(8.dp))
+                    .border(1.dp, Color(0xFF334155), RoundedCornerShape(8.dp))
+                    .padding(12.dp)
+            )
+
+            Text(
+                text = saveStatus,
+                color = if (saveError) Color(0xFFEF4444) else accentColor,
+                fontSize = 12.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun PermissionCard(
+    title: String,
+    subtitle: String,
+    granted: Boolean,
+    accentColor: Color,
+    buttonLabel: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0xFF141B29), RoundedCornerShape(12.dp))
+            .border(1.dp, if (granted) Color(0xFF22C55E) else Color(0xFF334155), RoundedCornerShape(12.dp))
+            .padding(16.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, color = Color(0xFFF8FAFC), fontSize = 14.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(4.dp))
+            Text(subtitle, color = Color(0xFF94A3B8), fontSize = 12.sp)
+        }
+        Button(
+            onClick = onClick,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (granted) Color(0xFF1E293B) else accentColor
+            )
+        ) {
+            Text(buttonLabel, fontSize = 12.sp, color = if (granted) Color.White else Color(0xFF0B0F17))
+        }
+    }
+}
+
+
+=== FILE: app/src/main/java/com/virtualtouch/studio/script/LiveScriptEngine.kt ===
+package com.virtualtouch.studio.script
+
+import com.virtualtouch.studio.model.DeckButtonConfig
+import com.virtualtouch.studio.model.GestureActionType
+import com.virtualtouch.studio.model.MacroSequence
+import com.virtualtouch.studio.model.MacroStep
+
+data class AppCodeState(
+    val appTitle: String = "Virtual Touch Studio",
+    val bubbleLabel: String = "VTS Touch",
+    val accentHex: Long = 0xFF38BDF8,
+    val opacity: Float = 0.94f,
+    val hapticsEnabled: Boolean = true,
+    val audioEnabled: Boolean = true,
+    val showTargeterOnStart: Boolean = false,
+    val deckButtons: List<DeckButtonConfig> = emptyList(),
+    val sequence: MacroSequence? = null
+)
+
+data class ScriptCompileResult(
+    val appState: AppCodeState?,
+    val errors: List<String>
+)
+
+object LiveScriptEngine {
+
+    val DEFAULT_SCRIPT = """
+        # Virtual Touch Studio - Live App Code
+        # Edit any line and tap Save & Apply. Persists offline across restarts.
+
+        TITLE Virtual Touch Studio
+        BUBBLE VTS Touch
+        ACCENT #38BDF8
+        OPACITY 0.95
+        HAPTICS true
+        AUDIO true
+        TARGETER false
+
+        # Custom Virtual Deck Buttons (label | x% | y% | toneHz)
+        BUTTON A_Tap 78% 70% 523Hz
+        BUTTON B_Back 88% 60% 392Hz
+        BUTTON X_Action 68% 60% 659Hz
+        BUTTON Y_Aux 78% 50% 784Hz
+
+        # Active Touch Macro Over Foreground Apps
+        LOOP 2
+        SPEED 1.0
+        TAP 50% 45% 80ms
+        WAIT 220ms
+        SWIPE 50% 78% 50% 28% 320ms
+        HOLD 72% 66% 420ms
+    """.trimIndent()
+
+    fun compile(source: String, name: String = "Live App Code"): ScriptCompileResult {
+        val steps = mutableListOf<MacroStep>()
+        val buttons = mutableListOf<DeckButtonConfig>()
+        val errors = mutableListOf<String>()
+
+        var appTitle = "Virtual Touch Studio"
+        var bubbleLabel = "VTS Touch"
+        var accentHex = 0xFF38BDF8L
+        var opacity = 0.94f
+        var haptics = true
+        var audio = true
+        var showTargeter = false
+        var loopCount = 1
+        var speed = 1.0f
+
+        source.lines().forEachIndexed { idx, rawLine ->
+            val lineNum = idx + 1
+            val line = rawLine.substringBefore('#').trim()
+            if (line.isEmpty()) return@forEachIndexed
+
+            val tokens = line.split(Regex("\\s+"))
+            when (tokens[0].uppercase()) {
+                "TITLE" -> {
+                    val value = line.removePrefix(tokens[0]).trim()
+                    if (value.isEmpty()) errors += "Line $lineNum: TITLE requires text"
+                    else appTitle = value
+                }
+                "BUBBLE" -> {
+                    val value = line.removePrefix(tokens[0]).trim()
+                    if (value.isEmpty()) errors += "Line $lineNum: BUBBLE requires label"
+                    else bubbleLabel = value
+                }
+                "ACCENT" -> {
+                    val raw = tokens.getOrNull(1)?.removePrefix("#")
+                    val parsed = raw?.toLongOrNull(16)
+                    if (parsed == null || (raw.length != 6 && raw.length != 8)) {
+                        errors += "Line $lineNum: ACCENT expects #RRGGBB hex"
+                    } else {
+                        accentHex = if (raw.length == 6) (0xFF000000L or parsed) else parsed
+                    }
+                }
+                "OPACITY" -> {
+                    val v = tokens.getOrNull(1)?.toFloatOrNull()
+                    if (v == null || v !in 0.35f..1.0f) errors += "Line $lineNum: OPACITY expects 0.35..1.0"
+                    else opacity = v
+                }
+                "HAPTICS" -> {
+                    val v = tokens.getOrNull(1)?.lowercase()?.toBooleanStrictOrNull()
+                    if (v == null) errors += "Line $lineNum: HAPTICS expects true or false"
+                    else haptics = v
+                }
+                "AUDIO" -> {
+                    val v = tokens.getOrNull(1)?.lowercase()?.toBooleanStrictOrNull()
+                    if (v == null) errors += "Line $lineNum: AUDIO expects true or false"
+                    else audio = v
+                }
+                "TARGETER" -> {
+                    val v = tokens.getOrNull(1)?.lowercase()?.toBooleanStrictOrNull()
+                    if (v == null) errors += "Line $lineNum: TARGETER expects true or false"
+                    else showTargeter = v
+                }
+                "BUTTON" -> {
+                    val label = tokens.getOrNull(1)?.replace('_', ' ')
+                    val bx = parseCoord(tokens.getOrNull(2))
+                    val by = parseCoord(tokens.getOrNull(3))
+                    val hz = tokens.getOrNull(4)?.lowercase()?.removeSuffix("hz")?.toFloatOrNull() ?: 440f
+                    if (label.isNullOrBlank() || bx == null || by == null) {
+                        errors += "Line $lineNum: BUTTON syntax is BUTTON <Label> <x%> <y%> [Hz]"
+                    } else {
+                        buttons += DeckButtonConfig(
+                            id = "btn-$lineNum",
+                            label = label,
+                            mode = "momentary",
+                            targetNormX = bx,
+                            targetNormY = by,
+                            toneHz = hz,
+                            accentHex = accentHex
+                        )
+                    }
+                }
+                "LOOP" -> {
+                    val v = tokens.getOrNull(1)?.toIntOrNull()
+                    if (v == null || v < 0) errors += "Line $lineNum: LOOP expects 0 (infinite) or positive integer"
+                    else loopCount = v
+                }
+                "SPEED" -> {
+                    val v = tokens.getOrNull(1)?.toFloatOrNull()
+                    if (v == null || v !in 0.25f..4.0f) errors += "Line $lineNum: SPEED expects 0.25..4.0"
+                    else speed = v
+                }
+                "TAP" -> {
+                    val x = parseCoord(tokens.getOrNull(1))
+                    val y = parseCoord(tokens.getOrNull(2))
+                    val dur = parseMs(tokens.getOrNull(3), 80L)
+                    if (x == null || y == null) {
+                        errors += "Line $lineNum: TAP syntax is TAP <x%> <y%> [ms]"
+                    } else {
+                        steps += MacroStep("scr-$lineNum", GestureActionType.TAP, "Script Tap", x, y, durationMs = dur, delayAfterMs = 140L)
+                    }
+                }
+                "HOLD" -> {
+                    val x = parseCoord(tokens.getOrNull(1))
+                    val y = parseCoord(tokens.getOrNull(2))
+                    val dur = parseMs(tokens.getOrNull(3), 450L)
+                    if (x == null || y == null) {
+                        errors += "Line $lineNum: HOLD syntax is HOLD <x%> <y%> [ms]"
+                    } else {
+                        steps += MacroStep("scr-$lineNum", GestureActionType.HOLD, "Script Hold", x, y, durationMs = dur, delayAfterMs = 140L)
+                    }
+                }
+                "SWIPE" -> {
+                    val x1 = parseCoord(tokens.getOrNull(1))
+                    val y1 = parseCoord(tokens.getOrNull(2))
+                    val x2 = parseCoord(tokens.getOrNull(3))
+                    val y2 = parseCoord(tokens.getOrNull(4))
+                    val dur = parseMs(tokens.getOrNull(5), 300L)
+                    if (x1 == null || y1 == null || x2 == null || y2 == null) {
+                        errors += "Line $lineNum: SWIPE syntax is SWIPE <x1%> <y1%> <x2%> <y2%> [ms]"
+                    } else {
+                        steps += MacroStep("scr-$lineNum", GestureActionType.SWIPE, "Script Swipe", x1, y1, x2, y2, durationMs = dur, delayAfterMs = 160L)
+                    }
+                }
+                "WAIT" -> {
+                    val dur = parseMs(tokens.getOrNull(1), -1L)
+                    if (dur < 10L) {
+                        errors += "Line $lineNum: WAIT expects milliseconds >= 10ms"
+                    } else {
+                        steps += MacroStep("scr-$lineNum", GestureActionType.WAIT, "Wait ${dur}ms", 0.5f, 0.5f, durationMs = dur, delayAfterMs = 0L)
+                    }
+                }
+                else -> errors += "Line $lineNum: Unknown instruction '${tokens[0]}'"
+            }
+        }
+
+        if (errors.isNotEmpty()) {
+            return ScriptCompileResult(null, errors)
+        }
+
+        val seq = if (steps.isNotEmpty()) {
+            MacroSequence(
+                id = "live-custom-script",
+                name = name,
+                loopCount = loopCount,
+                speed = speed,
+                steps = steps
+            )
+        } else null
+
+        return ScriptCompileResult(
+            appState = AppCodeState(
+                appTitle = appTitle,
+                bubbleLabel = bubbleLabel,
+                accentHex = accentHex,
+                opacity = opacity,
+                hapticsEnabled = haptics,
+                audioEnabled = audio,
+                showTargeterOnStart = showTargeter,
+                deckButtons = buttons,
+                sequence = seq
+            ),
+            errors = emptyList()
+        )
+    }
+
+    private fun parseCoord(token: String?): Float? {
+        if (token == null) return null
+        val cleaned = token.removeSuffix("%")
+        val value = cleaned.toFloatOrNull() ?: return null
+        return if (token.endsWith("%") || value > 1f) {
+            (value / 100f).coerceIn(0.01f, 0.99f)
+        } else {
+            value.coerceIn(0.01f, 0.99f)
+        }
+    }
+
+    private fun parseMs(token: String?, fallback: Long): Long {
+        if (token == null) return fallback
+        return token.lowercase().removeSuffix("ms").toLongOrNull() ?: fallback
+    }
+}
+
+
+=== FILE: app/src/main/java/com/virtualtouch/studio/data/OfflineMacroStore.kt ===
+package com.virtualtouch.studio.data
+
+import android.content.Context
+import com.virtualtouch.studio.model.DeckButtonConfig
+import com.virtualtouch.studio.model.GestureActionType
+import com.virtualtouch.studio.model.MacroSequence
+import com.virtualtouch.studio.model.MacroStep
+import com.virtualtouch.studio.model.StudioSettings
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+
+class OfflineMacroStore(private val context: Context) {
+
+    private val json = Json {
+        prettyPrint = true
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    private val macrosFile: File get() = File(context.filesDir, "vts_macros.json")
+    private val deckFile: File get() = File(context.filesDir, "vts_deck.json")
+    private val settingsFile: File get() = File(context.filesDir, "vts_settings.json")
+    private val scriptFile: File get() = File(context.filesDir, "vts_live_script.txt")
+
+    fun loadLiveScript(defaultScript: String): String {
+        if (!scriptFile.exists()) return defaultScript
+        return runCatching { scriptFile.readText() }.getOrElse { defaultScript }
+    }
+
+    fun saveLiveScript(script: String) {
+        scriptFile.writeText(script)
+    }
+
+    fun loadMacros(): List<MacroSequence> {
+        if (!macrosFile.exists()) return defaultMacros()
+        return runCatching {
+            json.decodeFromString<List<MacroSequence>>(macrosFile.readText())
+        }.getOrElse { defaultMacros() }
+    }
+
+    fun saveMacros(macros: List<MacroSequence>) {
+        macrosFile.writeText(json.encodeToString(macros))
+    }
+
+    fun loadDeckButtons(): List<DeckButtonConfig> {
+        if (!deckFile.exists()) return defaultDeckButtons()
+        return runCatching {
+            json.decodeFromString<List<DeckButtonConfig>>(deckFile.readText())
+        }.getOrElse { defaultDeckButtons() }
+    }
+
+    fun saveDeckButtons(buttons: List<DeckButtonConfig>) {
+        deckFile.writeText(json.encodeToString(buttons))
+    }
+
+    fun loadSettings(): StudioSettings {
+        if (!settingsFile.exists()) return StudioSettings()
+        return runCatching {
+            json.decodeFromString<StudioSettings>(settingsFile.readText())
+        }.getOrElse { StudioSettings() }
+    }
+
+    fun saveSettings(settings: StudioSettings) {
+        settingsFile.writeText(json.encodeToString(settings))
+    }
+
+    fun exportWorkspaceJson(): String {
+        val bundle = mapOf(
+            "macros" to json.encodeToString(loadMacros()),
+            "deck" to json.encodeToString(loadDeckButtons()),
+            "settings" to json.encodeToString(loadSettings()),
+            "script" to loadLiveScript("")
+        )
+        return json.encodeToString(bundle)
+    }
+
+    companion object {
+        fun defaultMacros(): List<MacroSequence> = listOf(
+            MacroSequence(
+                id = "macro-scroll-feed",
+                name = "Auto Scroll Feed",
+                loopCount = 3,
+                speed = 1.0f,
+                steps = listOf(
+                    MacroStep(
+                        id = "s1",
+                        type = GestureActionType.SWIPE,
+                        label = "Swipe Up Feed",
+                        normX = 0.50f,
+                        normY = 0.78f,
+                        endNormX = 0.50f,
+                        endNormY = 0.24f,
+                        durationMs = 340L,
+                        delayAfterMs = 900L
+                    ),
+                    MacroStep(
+                        id = "s2",
+                        type = GestureActionType.TAP,
+                        label = "Center Focus Tap",
+                        normX = 0.50f,
+                        normY = 0.45f,
+                        durationMs = 70L,
+                        delayAfterMs = 450L
+                    )
+                )
+            ),
+            MacroSequence(
+                id = "macro-quad-tap",
+                name = "Quad Screen Targets",
+                loopCount = 1,
+                speed = 1.25f,
+                steps = listOf(
+                    MacroStep("q1", GestureActionType.TAP, "Top-Left", 0.25f, 0.25f, durationMs = 70L, delayAfterMs = 150L),
+                    MacroStep("q2", GestureActionType.TAP, "Top-Right", 0.75f, 0.25f, durationMs = 70L, delayAfterMs = 150L),
+                    MacroStep("q3", GestureActionType.TAP, "Bottom-Right", 0.75f, 0.75f, durationMs = 70L, delayAfterMs = 150L),
+                    MacroStep("q4", GestureActionType.TAP, "Bottom-Left", 0.25f, 0.75f, durationMs = 70L, delayAfterMs = 150L)
+                )
+            )
+        )
+
+        fun defaultDeckButtons(): List<DeckButtonConfig> = listOf(
+            DeckButtonConfig("btn-a", "A · Tap", "momentary", 0.80f, 0.72f, 523.25f, 0xFF22C55E),
+            DeckButtonConfig("btn-b", "B · Back", "momentary", 0.88f, 0.62f, 392.00f, 0xFFEF4444),
+            DeckButtonConfig("btn-x", "X · Action", "momentary", 0.72f, 0.62f, 659.25f, 0xFF38BDF8),
+            DeckButtonConfig("btn-y", "Y · Aux", "momentary", 0.80f, 0.52f, 783.99f, 0xFFF59E0B),
+            DeckButtonConfig("btn-l1", "L1 · Hold", "toggle", 0.16f, 0.30f, 261.63f, 0xFF94A3B8),
+            DeckButtonConfig("btn-r1", "R1 · Boost", "toggle", 0.84f, 0.30f, 329.63f, 0xFF94A3B8)
+        )
+    }
+}
+
+
+=== FILE: app/src/main/java/com/virtualtouch/studio/audio/NativeToneSynthesizer.kt ===
+package com.virtualtouch.studio.audio
+
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlin.math.PI
+import kotlin.math.sin
+
+class NativeToneSynthesizer {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val sampleRate = 22050
+
+    fun playTone(freqHz: Float, durationMs: Int = 65, amplitude: Float = 0.25f) {
+        scope.launch {
+            val sampleCount = (sampleRate * (durationMs / 1000f)).toInt().coerceAtLeast(256)
+            val buffer = ShortArray(sampleCount)
+            val fadeSamples = (sampleCount * 0.18f).toInt().coerceAtLeast(1)
+
+            for (i in 0 until sampleCount) {
+                val angle = 2.0 * PI * freqHz * i / sampleRate
+                val env = when {
+                    i < fadeSamples -> i.toFloat() / fadeSamples
+                    i > sampleCount - fadeSamples -> (sampleCount - i).toFloat() / fadeSamples
+                    else -> 1f
+                }
+                buffer[i] = (sin(angle) * env * amplitude * Short.MAX_VALUE).toInt().toShort()
+            }
+
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .setBufferSizeInBytes(buffer.size * 2)
+                .build()
+
+            runCatching {
+                track.write(buffer, 0, buffer.size)
+                track.play()
+                Thread.sleep(durationMs.toLong() + 15L)
+                track.stop()
+                track.release()
+            }
+        }
+    }
+}
+
+
+=== FILE: app/src/main/java/com/virtualtouch/studio/model/StudioModels.kt ===
+package com.virtualtouch.studio.model
+
+import kotlinx.serialization.Serializable
+
+enum class OverlayTab(val title: String) {
+    PAD("Touch Pad"),
+    MACROS("Macros"),
+    SCRIPT("Script"),
+    DECK("Deck"),
+    TARGETER("Targeter"),
+    SYNTH("XY Synth"),
+    EVENTS("Events"),
+    SETTINGS("Settings")
+}
+
+@Serializable
+enum class GestureActionType {
+    TAP,
+    SWIPE,
+    HOLD,
+    WAIT
+}
+
+@Serializable
+data class MacroStep(
+    val id: String,
+    val type: GestureActionType,
+    val label: String,
+    val normX: Float,
+    val normY: Float,
+    val endNormX: Float? = null,
+    val endNormY: Float? = null,
+    val durationMs: Long = 100L,
+    val delayAfterMs: Long = 140L
+)
+
+@Serializable
+data class MacroSequence(
+    val id: String,
+    val name: String,
+    val loopCount: Int = 1, // 0 = continuous loop until stopped
+    val speed: Float = 1.0f,
+    val steps: List<MacroStep>
+)
+
+@Serializable
+data class DeckButtonConfig(
+    val id: String,
+    val label: String,
+    val mode: String = "momentary", // momentary | toggle
+    val targetNormX: Float,
+    val targetNormY: Float,
+    val toneHz: Float = 440f,
+    val accentHex: Long = 0xFF38BDF8
+)
+
+@Serializable
+data class StudioSettings(
+    val hapticsEnabled: Boolean = true,
+    val audioEnabled: Boolean = true,
+    val gridSnap: Boolean = false,
+    val gridDivisions: Int = 8,
+    val overlayOpacity: Float = 0.94f,
+    val panelLocked: Boolean = false,
+    val passThroughTouches: Boolean = false
+)
+
+data class TouchEventRecord(
+    val timestampMs: Long,
+    val action: String,
+    val pointerId: Int,
+    val normX: Float,
+    val normY: Float,
+    val detail: String = ""
+)
+
+
+=== FILE: app/src/main/AndroidManifest.xml ===
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Draw floating studio & target crosshairs over other Android apps -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <!-- Keep overlay and macro scheduler alive cleanly in foreground -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Native tactile haptic feedback -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- Zero INTERNET permission: 100% offline Android OS tool -->
+
+    <application
+        android:allowBackup="true"
+        android:icon="@android:drawable/sym_def_app_icon"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.VirtualTouchStudio">
+
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".service.TouchOverlayService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Floating virtual touch pad, macro launcher, and overlay controller across Android apps" />
+        </service>
+
+        <service
+            android:name=".service.VirtualTouchAccessibilityService"
+            android:exported="false"
+            android:label="@string/accessibility_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+    </application>
+
+</manifest>
+
+
+=== FILE: app/src/main/res/xml/accessibility_service_config.xml ===
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows"
+    android:canPerformGestures="true"
+    android:description="@string/accessibility_service_description"
+    android:notificationTimeout="50" />
+
+
+=== FILE: app/src/main/res/values/strings.xml ===
+<resources>
+    <string name="app_name">Virtual Touch Studio</string>
+    <string name="accessibility_service_label">Virtual Touch Gesture Engine</string>
+    <string name="accessibility_service_description">Allows Virtual Touch Studio to dispatch real touch taps, swipes, and hold macros over other Android apps completely offline.</string>
+</resources>
+
+
+=== FILE: app/src/main/res/values/themes.xml ===
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.VirtualTouchStudio" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0B0F17</item>
+        <item name="android:statusBarColor">#0B0F17</item>
+        <item name="android:navigationBarColor">#0B0F17</item>
+    </style>
+</resources>
+
+
+=== FILE: app/build.gradle.kts ===
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+    id("org.jetbrains.kotlin.plugin.serialization")
+}
+
+android {
+    namespace = "com.virtualtouch.studio"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "com.virtualtouch.studio"
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 1
+        versionName = "1.0.0"
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    buildFeatures {
+        compose = true
+    }
+}
+
+dependencies {
+    val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
+    implementation(composeBom)
+
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-service:2.8.7")
+    implementation("androidx.savedstate:savedstate-ktx:1.2.1")
+    implementation("androidx.activity:activity-compose:1.9.3")
+
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
+
+    // Pure offline JSON persistence for macros, button decks, and settings
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
+}
+
+
+=== FILE: build.gradle.kts ===
+plugins {
+    id("com.android.application") version "8.7.3" apply false
+    id("org.jetbrains.kotlin.android") version "2.1.0" apply false
+    id("org.jetbrains.kotlin.plugin.compose") version "2.1.0" apply false
+    id("org.jetbrains.kotlin.plugin.serialization") version "2.1.0" apply false
+}
+
+
+=== FILE: settings.gradle.kts ===
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.name = "VirtualTouchStudio"
+include(":app")
+
+
+=== FILE: gradle.properties ===
+org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+kotlin.code.style=official
+android.nonTransitiveRClass=true
+
+
+=== FILE: app/proguard-rules.pro ===
+-keepattributes *Annotation*
+-keep class com.virtualtouch.studio.model.** { *; }
+-dontwarn kotlinx.serialization.**
+
+
+=== FILE: .github/workflows/build-apk.yml ===
+name: Build Android Debug APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Accept Android SDK Licenses
+        run: |
+          if [ -n "$ANDROID_HOME" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          fi
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+      - name: Build Debug APK
+        run: gradle assembleDebug
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VirtualTouchStudio-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+
+
+=== FILE: README.md ===
+# Virtual Touch Studio (Native Kotlin Android OS Tool)
+
+Pure native Kotlin + Jetpack Compose Android application. Zero HTML, zero WebView, and zero `INTERNET` permission — runs completely offline as a system overlay (`TYPE_APPLICATION_OVERLAY`) and Accessibility Gesture Engine (`AccessibilityService.dispatchGesture`) over any Android app.
+
+## Included Modules
+
+- `TouchOverlayService.kt`: Foreground service hosting the draggable floating studio bubble, expanded Compose control panel, and floating Targeter crosshair over other apps.
+- `VirtualTouchAccessibilityService.kt`: Injects real OS-level taps, swipes, holds, and looped macros into whatever app is in the foreground.
+- `OfflineMacroStore.kt`: Persists macros, button deck mappings, and studio settings in local `filesDir` JSON files.
+- `NativeToneSynthesizer.kt`: Offline PCM `AudioTrack` synthesizer for XY pad and tactile feedback.
+- `OverlayStudioContent.kt` & `MainActivity.kt`: Native Jetpack Compose UI.
+
+## Build APK Offline in Android Studio
+
+1. Open the `android/` directory in Android Studio (Ladybug or newer).
+2. Let Gradle sync the Compose & Kotlin 2.1.0 dependencies.
+3. Build -> Build Bundle(s) / APK(s) -> Build APK(s) or run directly on your Android device (API 26+).
+4. Grant **Display over other apps** and enable **Virtual Touch Gesture Engine** in Android Accessibility Settings.
+
